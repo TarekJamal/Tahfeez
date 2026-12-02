@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import AudioPlayer from './AudioPlayer';
 import { audioUrl, ar } from '../lib/store';
 import { compare } from '../lib/compare';
+import { analyzeText, LETTERS } from '../lib/makhraj';
 
 // المراحل: idle → listen (تكرار X مرات) → record (النص مخفي) → review (مقارنة + فحص آلي للكلمات)
 const sttMsg = (c) => ({
@@ -16,7 +17,7 @@ const sttMsg = (c) => ({
 
 const LANGS = ['ar-SA', 'ar-EG', 'ar'];
 
-export default function MemorizationEngine({ surah, ayahs, repeats, memorized, onMemorized, focus, reciter }) {
+export default function MemorizationEngine({ surah, ayahs, repeats, memorized, onMemorized, focus, reciter, onOpenMakhraj }) {
   const [i, setI] = useState(0);
   const [phase, setPhase] = useState('idle');
   const [rep, setRep] = useState(1);
@@ -46,6 +47,7 @@ export default function MemorizationEngine({ surah, ayahs, repeats, memorized, o
   const ayah = ayahs[i] || ayahs[0];
   const key = `${surah.id}:${ayah.n}`;
   const result = useMemo(() => (heard == null ? null : compare(ayah.text, heard)), [heard, ayah.text]);
+  const letterCheck = useMemo(() => (heard == null ? null : analyzeText(ayah.text, heard)), [heard, ayah.text]);
   const heardNothing = heard != null && heard.trim() === '';
 
   const cancelRec = () => {
@@ -198,9 +200,28 @@ export default function MemorizationEngine({ surah, ayahs, repeats, memorized, o
                   {result.missing > 0 && <span className="font-normal opacity-80"> — {ar(result.missing)} كلمة ناقصة أو مختلفة (بالأحمر)</span>}
                 </p>
                 <p className="opacity-70">فهمتُ منك: {heard}</p>
+                {!!letterCheck?.confusions?.length && (
+                  <div className="rounded-xl bg-amber-500/10 p-3">
+                    <p className="font-bold">🎯 حروف تحتاج تدريباً</p>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {letterCheck.confusions.slice(0, 4).map((c) => (
+                        <span key={c.key} className="rounded-full bg-white/60 px-2 py-0.5 text-xs dark:bg-white/10">
+                          {LETTERS[c.from]?.name || c.from} → {LETTERS[c.to]?.name || c.to} ({ar(c.count)})
+                        </span>
+                      ))}
+                    </div>
+                    <p className="mt-1 text-xs leading-6 opacity-80">{letterCheck.confusions[0].advice?.body}</p>
+                  </div>
+                )}
+                {!!letterCheck?.drops?.length && (
+                  <p className="text-xs text-amber-600">✂️ يبدو أن هذه الحروف سقطت: {letterCheck.drops.map((d) => d.letter).join('، ')}</p>
+                )}
+                {onOpenMakhraj && (
+                  <button className="btn-ghost w-full" onClick={() => onOpenMakhraj(ayah.n)}>🗣️ تدريب المخارج على هذه الآية</button>
+                )}
               </>
             )}
-            <p className="text-xs opacity-60">فحص آلي تقريبي للكلمات فقط، ولا يحكم على التجويد ولا المخارج، وقد يخطئ. اعرض تلاوتك على مُقرئ متقن.</p>
+            <p className="text-xs opacity-60">فحص آلي تقريبي للكلمات والحروف، ولا يحكم على التجويد حكماً قطعياً. اعرض تلاوتك على مُقرئ متقن.</p>
           </div>
         ) : (
           <p className="text-xs opacity-60">الفحص الآلي للتلاوة يحتاج متصفح كروم أو إيدج أو سفاري.</p>

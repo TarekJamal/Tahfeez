@@ -1,6 +1,7 @@
 'use client';
 import { motion } from 'framer-motion';
 import { ar, calcStreak } from '../lib/store';
+import { LETTERS } from '../lib/makhraj';
 
 export default function Dashboard({ data, quran, full }) {
   const total = Object.keys(data.memorized).length;
@@ -17,6 +18,12 @@ export default function Dashboard({ data, quran, full }) {
   const shownSurahs = full ? per.filter((s) => s.done > 0) : per;
   const printed = per.filter((s) => s.done > 0 || s.ayahs.some((a) => data.notes[`${s.id}:${a.n}`]));
   const notesCount = Object.values(data.notes).filter(Boolean).length;
+  // أكثر الحروف التي تكرر فيها الخطأ أثناء تدريب المخارج
+  const makhraj = data.makhraj || { sessions: 0, letters: {} };
+  const weakLetters = Object.entries(makhraj.letters || {})
+    .filter(([ch]) => LETTERS[ch])
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
 
   const badges = [
     { t: 'أول آية', i: '🌱', ok: total >= 1 },
@@ -24,6 +31,7 @@ export default function Dashboard({ data, quran, full }) {
     { t: 'سورة كاملة', i: '📖', ok: fullSurahs >= 1 },
     { t: 'ثلاثة أيام متتالية', i: '🔥', ok: streak >= 3 },
     { t: 'صانع الروابط', i: '🔗', ok: notesCount >= 1 },
+    { t: 'مدقق المخارج', i: '🗣️', ok: (makhraj.sessions || 0) >= 1 },
     { t: 'ختم جزء كامل', i: '👑', ok: juzDone >= 1 },
     { t: 'خمسة أجزاء', i: '🏆', ok: juzDone >= 5 },
     { t: 'ختم القرآن', i: '🌙', ok: full && total >= all },
@@ -55,6 +63,36 @@ export default function Dashboard({ data, quran, full }) {
             ))}
           </div>
         </div>
+
+        {makhraj.sessions > 0 && (
+          <div className="card p-5">
+            <div className="mb-1 flex items-center justify-between">
+              <h3 className="font-bold">🗣️ مخارج تحتاج تدريباً</h3>
+              <span className="text-xs opacity-70">{ar(makhraj.sessions)} جلسة تحليل</span>
+            </div>
+            {weakLetters.length ? (
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {weakLetters.map(([ch, n]) => {
+                  const info = LETTERS[ch];
+                  return (
+                    <div key={ch} className="flex items-center gap-3 rounded-xl bg-emerald-900/5 p-2 dark:bg-white/5">
+                      <span className="font-quran text-3xl text-gold">{ch}</span>
+                      <div className="min-w-0 text-xs">
+                        <p className="font-bold">{info.name} — {info.makhraj}</p>
+                        <p className="opacity-70">{ar(n)} ملاحظة · {info.tip}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-sm opacity-70">لم تتكرر أخطاء حروف في جلساتك الأخيرة. أحسنت!</p>
+            )}
+            {makhraj.last && (
+              <p className="mt-3 text-xs opacity-60">آخر تحليل: سورة {quran.find((s) => s.id === makhraj.last.s)?.name || ''} — الآية {ar(makhraj.last.n)} · دقة الحروف {ar(makhraj.last.letters ?? makhraj.last.score)}٪</p>
+            )}
+          </div>
+        )}
 
         {full && (
           <div className="card p-5">
