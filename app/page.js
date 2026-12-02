@@ -2,19 +2,21 @@
 import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useQuran } from '../lib/useQuran';
-import { useLocalStorage, ar, RECITERS, INTERVALS, addDays, isDue } from '../lib/store';
+import { useLocalStorage, ar, RECITERS, INTERVALS, addDays, isDue, today } from '../lib/store';
 import Review from '../components/Review';
 import Listen from '../components/Listen';
 import MemorizationEngine from '../components/MemorizationEngine';
 import Dashboard from '../components/Dashboard';
+import MakhrajCoach from '../components/MakhrajCoach';
 import InstallButton from '../components/InstallButton';
 import { HideSeek, LinkNotes } from '../components/Extras';
 
 // id, أيقونة، الاسم الكامل (سطح المكتب)، الاسم القصير (شريط الهاتف)
 const VIEWS = [
   ['engine', '🎧', 'محرك الحفظ', 'الحفظ'], ['listen', '🎵', 'استماع وراديو', 'استماع'],
-  ['review', '🧠', 'المراجعة', 'مراجعة'], ['dash', '📊', 'تقدّمي', 'تقدّمي'],
-  ['hide', '🙈', 'الغميضة', 'الغميضة'], ['notes', '🔗', 'طريقة الربط', 'الربط'],
+  ['makhraj', '🗣️', 'تصحيح المخارج', 'المخارج'], ['review', '🧠', 'المراجعة', 'مراجعة'],
+  ['dash', '📊', 'تقدّمي', 'تقدّمي'], ['hide', '🙈', 'الغميضة', 'الغميضة'],
+  ['notes', '🔗', 'طريقة الربط', 'الربط'],
 ];
 const TABS = VIEWS.slice(0, 4), MORE = VIEWS.slice(4);
 
@@ -28,6 +30,7 @@ export default function App() {
   const [range, setRange] = useState([1, 7]);
   const [repeats, setRepeats] = useState(5);
   const [focus, setFocus] = useState(false);
+  const [makhrajN, setMakhrajN] = useState(null);
   const [sheet, setSheet] = useState(null); // null | settings | more
 
   const surah = quran.find((s) => s.id === surahId);
@@ -59,9 +62,25 @@ export default function App() {
       days: d.days.includes(addDays(0)) ? d.days : [...d.days, addDays(0)] };
   });
   const setNote = (k, v) => setData((d) => ({ ...d, notes: { ...d.notes, [k]: v } }));
+  // حفظ نتيجة تحليل المخارج: نجمع الحروف التي تكرر فيها الخطأ لنقترح تدريبات لاحقاً
+  const saveMakhraj = (r, meta) => setData((d) => {
+    const m = d.makhraj || { sessions: 0, letters: {} };
+    const letters = { ...(m.letters || {}) };
+    (r.text?.confusions || []).forEach((c) => { letters[c.from] = (letters[c.from] || 0) + c.count; });
+    (r.text?.drops || []).forEach((c) => { letters[c.letter] = (letters[c.letter] || 0) + c.count; });
+    return {
+      ...d,
+      makhraj: {
+        sessions: (m.sessions || 0) + 1,
+        letters,
+        last: { date: today(), s: meta.sid, n: meta.n, score: Math.round((r.text?.wordScore || 0) * 100), letters: Math.round((r.text?.letterScore || 0) * 100) },
+      },
+    };
+  });
 
   const engine = (f) => (
-    <MemorizationEngine surah={surah} ayahs={ayahs} repeats={repeats} memorized={data.memorized} onMemorized={onMemorized} focus={f} reciter={reciter} />
+    <MemorizationEngine surah={surah} ayahs={ayahs} repeats={repeats} memorized={data.memorized} onMemorized={onMemorized} focus={f} reciter={reciter}
+      onOpenMakhraj={(n) => { setMakhrajN(n); setFocus(false); open('makhraj'); }} />
   );
 
   if (focus) return (
@@ -93,7 +112,7 @@ export default function App() {
     </div>
   );
   const statusText = { sample: '📖 النسخة التجريبية (٤ سور)', loading: '⏳ جارٍ تحميل المصحف كاملاً…', offline: '⚠️ تعذّر تحميل المصحف — النسخة التجريبية (٤ سور)', full: '✅ المصحف كاملاً — ١١٤ سورة' }[status];
-  const title = { dash: 'لوحة التقدّم', review: 'مراجعة اليوم', listen: 'الاستماع والراديو' }[view] || `سورة ${surah.name}`;
+  const title = { dash: 'لوحة التقدّم', review: 'مراجعة اليوم', listen: 'الاستماع والراديو', makhraj: 'تصحيح المخارج' }[view] || `سورة ${surah.name}`;
 
   return (
     <div className="min-h-screen md:flex">
@@ -131,6 +150,7 @@ export default function App() {
           <motion.div key={view} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
             {view === 'engine' && engine(false)}
             {view === 'listen' && <Listen quran={quran} surahId={surahId} range={range} reciter={reciter} />}
+            {view === 'makhraj' && <MakhrajCoach quran={quran} surah={surah} ayahs={ayahs} reciter={reciter} onResult={saveMakhraj} initialN={makhrajN} />}
             {view === 'hide' && <HideSeek ayahs={ayahs} />}
             {view === 'notes' && <LinkNotes surah={surah} ayahs={ayahs} notes={data.notes} setNote={setNote} />}
             {view === 'review' && <Review quran={quran} data={data} reciter={reciter} grade={grade} />}
