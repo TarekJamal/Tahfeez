@@ -22,6 +22,8 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
   const [report, setReport] = useState(null);
   const [playing, setPlaying] = useState('');
   const [rate, setRate] = useState(0.65);
+  const [manual, setManual] = useState('');
+  const [manualUsed, setManualUsed] = useState(false);
   const audioRef = useRef(null);
   const ayah = ayahs[Math.min(idx, ayahs.length - 1)];
   const ayahRef = useRef(ayah);
@@ -33,7 +35,7 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
 
   const {
     recording, processing, url, transcript, live, metrics, error, sttError, elapsed,
-    sttOk, start, stop, reset,
+    sttOk, sttEnabled, setStt, level, start, stop, reset,
   } = useVoiceCheck({
     expectedLetters: lettersOf(ayah.text).length,
     onFinish: ({ transcript: said, metrics: m }) => {
@@ -49,6 +51,8 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
   useEffect(() => {
     reset();
     setReport(null);
+    setManual('');
+    setManualUsed(false);
     audioRef.current?.pause();
     setPlaying('');
   }, [ayah.text, reset]);
@@ -81,11 +85,25 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
     audioRef.current?.pause();
     setPlaying('');
     setReport(null);
+    setManual('');
+    setManualUsed(false);
     start();
   };
 
+  // تحليل يدوي احتياطي: لو المتصفح سجّل الصوت لكن لم يفرّغ النص
+  const analyzeManual = () => {
+    const a = ayahRef.current;
+    if (!a || !manual.trim()) return;
+    const r = buildReport(a.text, manual.trim(), metrics);
+    setReport(r);
+    setManualUsed(true);
+    try { onResultRef.current?.(r, { sid: surahRef.current.id, n: a.n }); } catch {}
+  };
+
   const t = report?.text;
-  const hasText = !!(transcript || '').trim();
+  const hasText = !!(transcript || (manualUsed && manual.trim()) || '').trim();
+  const levelDb = Math.round(level * 60 - 60);
+  const levelColor = level > 0.5 ? 'bg-emerald-500' : level > 0.22 ? 'bg-gold' : 'bg-red-500';
   const wordPct = t ? Math.round(t.wordScore * 100) : 0;
   const letterPct = t ? Math.round(t.letterScore * 100) : 0;
   const clarity = metrics ? Math.round(Math.min(1, metrics.speechRatio) * 100) : 0;
@@ -138,9 +156,26 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
           )}
         </div>
 
+        {sttOk && !recording && (
+          <label className="flex items-start gap-2 text-xs opacity-80">
+            <input type="checkbox" className="mt-1" checked={sttEnabled} onChange={(e) => setStt(e.target.checked)} />
+            <span>تفريغ الكلام آلياً (أوقفه لو التسجيل بيطلع من غير صوت أو ظهر خطأ في التعرف على الكلام).</span>
+          </label>
+        )}
+
         {recording && (
-          <div className="rounded-xl bg-emerald-500/10 p-3 text-sm">
+          <div className="space-y-2 rounded-xl bg-emerald-500/10 p-3 text-sm">
             <p className="min-h-[1.5rem]">{live ? `أسمعك: ${live}` : 'بانتظار صوتك… اقرأ الآية بوضوح وقرب الميكروفون.'}</p>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] opacity-70">مستوى الميكروفون</span>
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                <div className={`h-full rounded-full transition-all duration-100 ${levelColor}`} style={{ width: `${Math.round(level * 100)}%` }} />
+              </div>
+              <span className="w-12 text-[11px] tabular-nums opacity-70">{levelDb} dB</span>
+            </div>
+            {level < 0.08 && (
+              <p className="text-xs text-red-500">مفيش صوت واصل للميكروفون… اقترب وتكلم بصوت مسموع، أو اختر الميكروفون الصحيح من إعدادات المتصفح.</p>
+            )}
             {playing && <p className="mt-1 text-xs text-gold">🔊 يُشغّل الآن المرجع الصوتي — التسجيل مستمر.</p>}
           </div>
         )}
@@ -148,7 +183,7 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
         {error && <p className="rounded-xl bg-red-500/10 p-3 text-sm text-red-500">{error}</p>}
         {sttError && !recording && <p className="rounded-xl bg-amber-500/10 p-3 text-sm text-amber-600">{sttMessage(sttError)}</p>}
         {!sttOk && !error && (
-          <p className="text-xs opacity-60">التفريغ الآلي غير مدعوم في هذا المتصفح؛ سيُعرض تحليل الصوت فقط. يعمل بكفاءة على Chrome/Edge.</p>
+          <p className="text-xs opacity-60">التفريغ الآلي غير مدعوم في هذا المتصفح؛ هنعرض تحليل الصوت، وتقدر تكتب النص بنفسك بعد التسجيل. يعمل بكفاءة على Chrome/Edge.</p>
         )}
 
         {url && (
@@ -174,11 +209,37 @@ export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, i
                 </div>
               ))}
             </div>
+            {metrics?.estimated && (
+              <p className="text-[11px] opacity-60">ℹ️ القياسات مأخوذة من مستوى الصوت أثناء التسجيل (تعذّر فك ترميز الملف على هذا المتصفح).</p>
+            )}
 
             {transcript ? (
               <p className="text-sm opacity-80">فهمتُ منك: <span className="font-quran text-lg">{transcript}</span></p>
+            ) : manualUsed ? (
+              <p className="text-sm opacity-80">
+                حللنا النص المكتوب: <span className="font-quran text-lg">{manual}</span>
+                <button className="mr-2 text-xs text-gold underline" onClick={() => setManualUsed(false)}>تعديل</button>
+              </p>
             ) : (
-              <p className="text-sm opacity-80">لم يصل نص من التسجيل؛ اعتمدنا على الصوت فقط.</p>
+              <div className="space-y-2 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
+                <p className="font-bold">🎧 التسجيل وصل{metrics?.duration ? ` (${ar(metrics.duration)} ثانية)` : ''} لكن المتصفح لم يفرّغ النص.</p>
+                <p className="text-xs leading-6 opacity-80">
+                  {metrics && metrics.speechRatio < 0.05
+                    ? 'مستوى الصوت في التسجيل منخفض جداً؛ جرّب مرة أخرى بصوت أعلى وقريب من الميكروفون.'
+                    : 'تقدر تكتب أو تلصق الكلمات اللي قرأتها بنفسك، وهنحلل الحروف والمخارج من النص مع قياسات الصوت.'}
+                </p>
+                <textarea
+                  rows={3}
+                  dir="rtl"
+                  value={manual}
+                  onChange={(e) => setManual(e.target.value)}
+                  placeholder="اكتب ما قرأته من الآية هنا…"
+                  className="w-full rounded-xl border border-black/10 bg-white/70 p-2 font-quran text-lg leading-9 outline-none focus:border-gold dark:bg-black/20"
+                />
+                <button className="btn-ghost !min-h-0 px-3 py-1 text-sm" onClick={analyzeManual} disabled={!manual.trim()}>
+                  🔍 حلّل النص المكتوب
+                </button>
+              </div>
             )}
 
             <div className="space-y-2">
