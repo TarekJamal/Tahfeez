@@ -1,264 +1,287 @@
 'use client';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import AudioPlayer from './AudioPlayer';
+// تصحيح المخارج: يسجّل تسميع المستخدم، يحلل الصوت والكلمات، ويعطي نصائح وتدريبات
+import { useEffect, useRef, useState } from 'react';
+import { buildReport, lettersOf, findWordAyah } from '../lib/makhraj';
+import { useVoiceCheck, sttMessage } from '../lib/useVoiceCheck';
 import { audioUrl, ar } from '../lib/store';
-import { compare } from '../lib/compare';
-import { analyzeText, LETTERS } from '../lib/makhraj';
+import LetterGuide from './LetterGuide';
 
-// المراحل: idle → listen (تكرار X مرات) → record (النص مخفي) → review (مقارنة + فحص آلي للكلمات)
-const sttMsg = (c) => ({
-  'not-allowed': 'المتصفح منع خدمة التعرف على الكلام. اسمح بالميكروفون واستخدم كروم أو إيدج (متصفح برايف يمنعها).',
-  'service-not-allowed': 'المتصفح منع خدمة التعرف على الكلام. اسمح بالميكروفون واستخدم كروم أو إيدج (متصفح برايف يمنعها).',
-  'audio-capture': 'تعذّر استخدام الميكروفون للتعرف على الكلام (قد يكون مشغولاً بالتسجيل). فعّل «فحص بدون تسجيل صوتي» أدناه.',
-  network: 'خدمة التعرف على الكلام تحتاج اتصالاً بالإنترنت، وتعذّر الوصول إليها (أو أن المتصفح يحجبها).',
-  'language-not-supported': 'المتصفح لا يدعم التعرف على اللغة العربية.',
-}[c] || `تعذّر التعرف على الكلام (${c}).`);
+const fmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
-const LANGS = ['ar-SA', 'ar-EG', 'ar'];
+const TONE = {
+  warn: 'border-red-500/30 bg-red-500/5',
+  info: 'border-sky-500/30 bg-sky-500/5',
+  good: 'border-emerald-500/30 bg-emerald-500/5',
+};
 
-export default function MemorizationEngine({ surah, ayahs, repeats, memorized, onMemorized, focus, reciter, onOpenMakhraj }) {
-  const [i, setI] = useState(0);
-  const [phase, setPhase] = useState('idle');
-  const [rep, setRep] = useState(1);
-  const [playing, setPlaying] = useState(false);
-  const [rate, setRate] = useState(1);
-  const [token, setToken] = useState(0);
-  const [userUrl, setUserUrl] = useState(null);
-  const [err, setErr] = useState('');
-  const [heard, setHeard] = useState(null);      // نص التلاوة كما فهمه المتصفح
-  const [checking, setChecking] = useState(false);
-  const [srOk, setSrOk] = useState(true);
-  const recRef = useRef(null);
-  const recog = useRef(null);
-  const heardRef = useRef('');
-  const chunks = useRef([]);
-  const auto = useRef(false);
-  const cancelled = useRef(false);
-  const sess = useRef(0);
-  const wantSR = useRef(false);
-  const finalRef = useRef('');
-  const [live, setLive] = useState('');
-  const [sttErr, setSttErr] = useState('');
-  const [sttOnly, setSttOnly] = useState(false);
+export default function MakhrajCoach({ quran, surah, ayahs, reciter, onResult, initialN }) {
+  const [idx, setIdx] = useState(() => {
+    const k = ayahs.findIndex((a) => a.n === initialN);
+    return k >= 0 ? k : 0;
+  });
+  const [report, setReport] = useState(null);
+  const [playing, setPlaying] = useState('');
+  const [rate, setRate] = useState(0.65);
+  const [manual, setManual] = useState('');
+  const [manualUsed, setManualUsed] = useState(false);
+  const audioRef = useRef(null);
+  const ayah = ayahs[Math.min(idx, ayahs.length - 1)];
+  const ayahRef = useRef(ayah);
+  ayahRef.current = ayah;
+  const surahRef = useRef(surah);
+  surahRef.current = surah;
+  const onResultRef = useRef(onResult);
+  onResultRef.current = onResult;
 
-  useEffect(() => { setSrOk(!!(window.SpeechRecognition || window.webkitSpeechRecognition)); }, []);
+  const {
+    recording, processing, url, transcript, live, metrics, error, sttError, elapsed,
+    sttOk, sttEnabled, setStt, level, start, stop, reset,
+  } = useVoiceCheck({
+    expectedLetters: lettersOf(ayah.text).length,
+    onFinish: ({ transcript: said, metrics: m }) => {
+      const a = ayahRef.current;
+      if (!a) return;
+      const r = buildReport(a.text, said, m);
+      setReport(r);
+      try { onResultRef.current?.(r, { sid: surahRef.current.id, n: a.n }); } catch {}
+    },
+  });
 
-  const ayah = ayahs[i] || ayahs[0];
-  const key = `${surah.id}:${ayah.n}`;
-  const result = useMemo(() => (heard == null ? null : compare(ayah.text, heard)), [heard, ayah.text]);
-  const letterCheck = useMemo(() => (heard == null ? null : analyzeText(ayah.text, heard)), [heard, ayah.text]);
-  const heardNothing = heard != null && heard.trim() === '';
+  // تغيير الآية يوقف أي تسجيل ويصفّر النتيجة
+  useEffect(() => {
+    reset();
+    setReport(null);
+    setManual('');
+    setManualUsed(false);
+    audioRef.current?.pause();
+    setPlaying('');
+  }, [ayah.text, reset]);
 
-  const cancelRec = () => {
-    sess.current += 1;
-    if (recRef.current?.state === 'recording') { cancelled.current = true; recRef.current.stop(); }
-    wantSR.current = false;
-    try { recog.current?.abort(); } catch {}
-    recog.current = null; setHeard(null); setChecking(false); setLive(''); setSttErr('');
-  };
-  const reset = () => { cancelRec(); setI(0); setPhase('idle'); setPlaying(false); setUserUrl(null); setErr(''); };
-  useEffect(reset, [surah.id, ayahs[0]?.n, ayahs.length]);
+  useEffect(() => () => { audioRef.current?.pause(); }, []);
 
-  const start = () => {
-    sess.current += 1; setHeard(null); setChecking(false);
-    setUserUrl(null); setErr(''); setRep(1); setPhase('listen');
-    setToken((t) => t + 1); setPlaying(true);
-  };
-  useEffect(() => { if (auto.current) { auto.current = false; start(); } }, [i]);
-
-  // انتقال يدوي بين الآيات دون اعتبارها محفوظة
-  const jump = (d) => {
-    const ni = Math.min(Math.max(i + d, 0), ayahs.length - 1);
-    if (ni === i) return;
-    cancelRec(); setPlaying(false); setPhase('idle'); setUserUrl(null); setErr(''); setI(ni);
+  const play = (src, label = 'ayah', r = rate) => {
+    audioRef.current?.pause();
+    const a = new Audio(src);
+    a.playbackRate = r;
+    audioRef.current = a;
+    setPlaying(label);
+    a.onended = () => setPlaying('');
+    a.play().catch(() => setPlaying(''));
   };
 
-  // تفريغ التلاوة إلى نص (Web Speech API) مع إعادة التشغيل التلقائي عند الصمت وتجربة لهجات عربية بديلة
-  const startSR = () => {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    heardRef.current = ''; finalRef.current = ''; recog.current = null; setLive(''); setSttErr('');
-    if (!SR) return;
-    let li = 0; wantSR.current = true;
-    const make = () => {
-      const rec = new SR(); let interim = '';
-      rec.lang = LANGS[li]; rec.continuous = true; rec.interimResults = true;
-      rec.onresult = (e) => {
-        interim = '';
-        for (let k = e.resultIndex; k < e.results.length; k++) {
-          const r = e.results[k];
-          if (r.isFinal) finalRef.current += ' ' + r[0].transcript; else interim += ' ' + r[0].transcript;
-        }
-        heardRef.current = (finalRef.current + ' ' + interim).trim();
-        setLive(heardRef.current);
-      };
-      rec.onerror = (e) => {
-        if (e.error === 'no-speech' || e.error === 'aborted') return;
-        if (e.error === 'language-not-supported' && li < LANGS.length - 1) { li++; return; }
-        setSttErr(e.error); wantSR.current = false;
-      };
-      rec.onend = () => {
-        if (interim) { finalRef.current += ' ' + interim; interim = ''; }
-        if (wantSR.current) { try { const nx = make(); nx.start(); recog.current = nx; } catch {} }
-      };
-      return rec;
-    };
-    try { const r = make(); r.start(); recog.current = r; } catch { setSttErr('start-failed'); }
+  const playWord = (word) => {
+    const w = String(word).replace(/[^\u0621-\u064A]/g, '');
+    const found = findWordAyah(quran || [], w || word);
+    if (!found) return;
+    play(audioUrl(found.surahId, found.n, reciter), `w:${word}`, 0.6);
   };
 
-  // نهاية التسميع: نوقف التعرف وننتظر التفريغ النهائي ثم نقارن بنص الآية
-  const finish = () => {
-    wantSR.current = false;
-    const my = sess.current;
-    setPhase('review');
-    if (recog.current) {
-      setChecking(true);
-      try { recog.current.stop(); } catch {}
-      setTimeout(() => { if (my !== sess.current) return; setHeard(heardRef.current); setChecking(false); }, 1500);
-    }
-  };
-  const endRecording = () => (recRef.current?.state === 'recording' ? recRef.current.stop() : finish());
-
-  const startRec = async () => {
-    if (sttOnly) { // فحص بدون تسجيل صوتي: لتجنّب تعارض الميكروفون
-      recRef.current = null; setUserUrl(null);
-      if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) { setErr('هذا المتصفح لا يدعم التعرف على الكلام.'); setPhase('review'); return; }
-      startSR(); setPhase('record'); return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mr = new MediaRecorder(stream);
-      chunks.current = [];
-      mr.ondataavailable = (e) => chunks.current.push(e.data);
-      mr.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (cancelled.current) { cancelled.current = false; return; }
-        const url = URL.createObjectURL(new Blob(chunks.current, { type: mr.mimeType }));
-        setUserUrl(url);
-        new Audio(url).play().catch(() => {}); // يعيد تشغيل تسجيلك تلقائياً
-        finish();
-      };
-      mr.start(); recRef.current = mr; startSR(); setPhase('record');
-    } catch {
-      setErr('تعذّر الوصول إلى الميكروفون. اسمح للمتصفح باستخدامه ثم أعد المحاولة.');
-      setPhase('review');
-    }
+  const go = (d) => {
+    const ni = Math.min(Math.max(idx + d, 0), ayahs.length - 1);
+    if (ni !== idx) setIdx(ni);
   };
 
-  const onEnded = () => {
-    if (phase !== 'listen') return setPlaying(false);
-    if (rep < repeats) { setRep((r) => r + 1); setToken((t) => t + 1); }
-    else { setPlaying(false); startRec(); }
+  const startRec = () => {
+    audioRef.current?.pause();
+    setPlaying('');
+    setReport(null);
+    setManual('');
+    setManualUsed(false);
+    start();
   };
 
-  const next = () => (i < ayahs.length - 1 ? setI(i + 1) : (setPhase('idle'), setI(0)));
-  const done = () => { onMemorized(ayah.n); auto.current = i < ayahs.length - 1; next(); };
-  const pct = result ? Math.round(result.score * 100) : 0;
-  const showWords = phase === 'review' && result && !heardNothing;
+  // تحليل يدوي احتياطي: لو المتصفح سجّل الصوت لكن لم يفرّغ النص
+  const analyzeManual = () => {
+    const a = ayahRef.current;
+    if (!a || !manual.trim()) return;
+    const r = buildReport(a.text, manual.trim(), metrics);
+    setReport(r);
+    setManualUsed(true);
+    try { onResultRef.current?.(r, { sid: surahRef.current.id, n: a.n }); } catch {}
+  };
+
+  const t = report?.text;
+  const hasText = !!(transcript || (manualUsed && manual.trim()) || '').trim();
+  const levelDb = Math.round(level * 60 - 60);
+  const levelColor = level > 0.5 ? 'bg-emerald-500' : level > 0.22 ? 'bg-gold' : 'bg-red-500';
+  const wordPct = t ? Math.round(t.wordScore * 100) : 0;
+  const letterPct = t ? Math.round(t.letterScore * 100) : 0;
+  const clarity = metrics ? Math.round(Math.min(1, metrics.speechRatio) * 100) : 0;
+
+  const scoreCards = [
+    ['دقة الكلمات', hasText ? `${ar(wordPct)}٪` : '—', !hasText ? 'opacity-50' : wordPct >= 80 ? 'text-emerald-500' : wordPct >= 50 ? 'text-gold' : 'text-red-500'],
+    ['دقة الحروف', hasText ? `${ar(letterPct)}٪` : '—', !hasText ? 'opacity-50' : letterPct >= 85 ? 'text-emerald-500' : letterPct >= 60 ? 'text-gold' : 'text-red-500'],
+    ['وضوح الصوت', metrics ? `${ar(clarity)}٪` : '—', clarity >= 55 ? 'text-emerald-500' : 'text-gold'],
+    ['السرعة', metrics?.lettersPerSec ? `${ar(metrics.lettersPerSec)} حرف/ث` : '—', (metrics?.lettersPerSec || 0) > 16 ? 'text-red-500' : 'text-emerald-500'],
+  ];
 
   return (
     <div className="space-y-4">
-      {!focus && (
-        <div className="flex items-center justify-between text-sm opacity-80">
-          <span>الآية {ar(ayah.n)} — ({ar(i + 1)} من {ar(ayahs.length)}) {memorized[key] && '✅ محفوظة'}</span>
-          <span>{phase === 'listen' ? `التكرار ${ar(rep)} / ${ar(repeats)}` : ''}</span>
+      {/* اختيار الآية والتسجيل */}
+      <div className="card space-y-4 p-4 md:p-6">
+        <p className="rounded-xl bg-gold/10 p-2.5 text-xs leading-6">
+          🎯 استمع للآية، ثم سجّل تسميعك. سنقارن نطقك بالآية، ونحدد الحروف التي قد تحتاج تصحيح مخرج،
+          مع شرح المخرج وكلمات للتدريب. (تحليل تقريبي — التصحيح النهائي عند مُقرئ متقن)
+        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <span className="opacity-80">سورة {surah.name} — الآية {ar(ayah.n)} ({ar(idx + 1)} من {ar(ayahs.length)})</span>
+          <div className="flex gap-2">
+            <button className="btn-ghost !min-h-0 px-3 py-1" disabled={recording || idx === 0} onClick={() => go(-1)}>⏮</button>
+            <button className="btn-ghost !min-h-0 px-3 py-1" disabled={recording || idx >= ayahs.length - 1} onClick={() => go(1)}>⏭</button>
+          </div>
         </div>
-      )}
 
-      <div className="card flex min-h-[260px] items-center justify-center p-6 text-center md:p-12">
-        <AnimatePresence mode="wait">
-          {phase === 'record' ? (
-            <motion.div key="rec" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="space-y-4">
-              <motion.div animate={{ scale: [1, 1.25, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} className="text-6xl">🎙️</motion.div>
-              <p className="text-lg">النص مخفي — سمِّع الآية من حفظك الآن</p>
-              <button className="btn-gold" onClick={endRecording}>⏹ أنهيت التسميع</button>
-              {srOk && <p className="min-h-[1.5rem] text-sm opacity-70">{live ? `أسمعك: ${live}` : 'بانتظار صوتك…'}</p>}
-              {sttErr && <p className="text-sm text-red-500">{sttMsg(sttErr)}</p>}
-            </motion.div>
+        <p className="text-center font-quran text-3xl leading-[2.3] md:text-5xl">
+          {ayah.text} <span className="text-gold">﴿{ar(ayah.n)}﴾</span>
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button className="btn-gold" disabled={recording} onClick={() => play(audioUrl(surah.id, ayah.n, reciter), 'ayah')}>
+            🔉 استمع للقارئ
+          </button>
+          <label className="flex items-center gap-1 text-xs">
+            <input type="range" min="50" max="100" step="5" value={rate * 100}
+              onChange={(e) => setRate(+e.target.value / 100)} />
+            سرعة {ar(Math.round(rate * 100))}٪
+          </label>
+          {!recording ? (
+            <button className="btn-main" onClick={startRec} disabled={processing}>
+              {processing ? '⏳ جارٍ التحليل…' : '🎙️ سجّل تسميعك'}
+            </button>
           ) : (
-            <motion.p key={ayah.n} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
-              className={`font-quran leading-[2.3] ${focus ? 'text-4xl md:text-6xl' : 'text-3xl md:text-5xl'}`}>
-              {showWords
-                ? result.words.map((x, k) => (
-                    <span key={k} className={`mx-1 inline-block ${x.ok ? 'text-emerald-500' : 'text-red-500 underline decoration-wavy'}`}>{x.w}</span>))
-                : ayah.text}{' '}
-              <span className="text-gold">﴿{ar(ayah.n)}﴾</span>
-            </motion.p>
+            <button className="btn-main animate-pulse" onClick={stop}>⏹ أنهيت التسميع ({fmt(elapsed)})</button>
           )}
-        </AnimatePresence>
+          {report && (
+            <button className="btn-ghost" onClick={() => { reset(); setReport(null); }}>🔄 تسجيل جديد</button>
+          )}
+        </div>
+
+        {sttOk && !recording && (
+          <label className="flex items-start gap-2 text-xs opacity-80">
+            <input type="checkbox" className="mt-1" checked={sttEnabled} onChange={(e) => setStt(e.target.checked)} />
+            <span>تفريغ الكلام آلياً (أوقفه لو التسجيل بيطلع من غير صوت أو ظهر خطأ في التعرف على الكلام).</span>
+          </label>
+        )}
+
+        {recording && (
+          <div className="space-y-2 rounded-xl bg-emerald-500/10 p-3 text-sm">
+            <p className="min-h-[1.5rem]">{live ? `أسمعك: ${live}` : 'بانتظار صوتك… اقرأ الآية بوضوح وقرب الميكروفون.'}</p>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] opacity-70">مستوى الميكروفون</span>
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                <div className={`h-full rounded-full transition-all duration-100 ${levelColor}`} style={{ width: `${Math.round(level * 100)}%` }} />
+              </div>
+              <span className="w-12 text-[11px] tabular-nums opacity-70">{levelDb} dB</span>
+            </div>
+            {level < 0.08 && (
+              <p className="text-xs text-red-500">مفيش صوت واصل للميكروفون… اقترب وتكلم بصوت مسموع، أو اختر الميكروفون الصحيح من إعدادات المتصفح.</p>
+            )}
+            {playing && <p className="mt-1 text-xs text-gold">🔊 يُشغّل الآن المرجع الصوتي — التسجيل مستمر.</p>}
+          </div>
+        )}
+
+        {error && <p className="rounded-xl bg-red-500/10 p-3 text-sm text-red-500">{error}</p>}
+        {sttError && !recording && <p className="rounded-xl bg-amber-500/10 p-3 text-sm text-amber-600">{sttMessage(sttError)}</p>}
+        {!sttOk && !error && (
+          <p className="text-xs opacity-60">التفريغ الآلي غير مدعوم في هذا المتصفح؛ هنعرض تحليل الصوت، وتقدر تكتب النص بنفسك بعد التسجيل. يعمل بكفاءة على Chrome/Edge.</p>
+        )}
+
+        {url && (
+          <div className="space-y-1">
+            <p className="text-xs opacity-60">تسجيلك (اسمع نفسك وقارنه بالقارئ):</p>
+            <audio controls src={url} className="h-10 w-full" />
+          </div>
+        )}
       </div>
 
-      {!focus && phase === 'review' && !err && (
-        srOk ? (
-          <div className="card space-y-2 p-4 text-sm">
-            {checking && <p>⏳ جارٍ فحص تلاوتك…</p>}
-            {!checking && heardNothing && <p className={sttErr ? 'text-red-500' : ''}>{sttErr ? sttMsg(sttErr) : 'لم يصلني نص من تلاوتك. أعد المحاولة بصوت أعلى وقريباً من الميكروفون، أو جرّب «فحص بدون تسجيل صوتي».'}</p>}
-            {!checking && result && !heardNothing && (
-              <>
-                <p className="font-bold">
-                  دقة الكلمات: <span className={pct >= 80 ? 'text-emerald-500' : pct >= 50 ? 'text-gold' : 'text-red-500'}>{ar(pct)}٪</span>
-                  {result.missing > 0 && <span className="font-normal opacity-80"> — {ar(result.missing)} كلمة ناقصة أو مختلفة (بالأحمر)</span>}
+      {/* التقرير */}
+      {processing && <div className="card p-6 text-center text-sm">⏳ جارٍ تحليل الصوت والكلمات…</div>}
+
+      {report && !processing && (
+        <>
+          <div className="card space-y-4 p-4 md:p-6">
+            <h3 className="font-bold">📋 تحليل التسميع</h3>
+            <div className="grid grid-cols-2 gap-2 text-center md:grid-cols-4">
+              {scoreCards.map(([l, v, c]) => (
+                <div key={l} className="rounded-xl bg-emerald-900/5 p-2 dark:bg-white/5">
+                  <div className={`text-xl font-bold ${c}`}>{v}</div>
+                  <div className="text-[11px] opacity-70">{l}</div>
+                </div>
+              ))}
+            </div>
+            {metrics?.estimated && (
+              <p className="text-[11px] opacity-60">ℹ️ القياسات مأخوذة من مستوى الصوت أثناء التسجيل (تعذّر فك ترميز الملف على هذا المتصفح).</p>
+            )}
+
+            {transcript ? (
+              <p className="text-sm opacity-80">فهمتُ منك: <span className="font-quran text-lg">{transcript}</span></p>
+            ) : manualUsed ? (
+              <p className="text-sm opacity-80">
+                حللنا النص المكتوب: <span className="font-quran text-lg">{manual}</span>
+                <button className="mr-2 text-xs text-gold underline" onClick={() => setManualUsed(false)}>تعديل</button>
+              </p>
+            ) : (
+              <div className="space-y-2 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
+                <p className="font-bold">🎧 التسجيل وصل{metrics?.duration ? ` (${ar(metrics.duration)} ثانية)` : ''} لكن المتصفح لم يفرّغ النص.</p>
+                <p className="text-xs leading-6 opacity-80">
+                  {metrics && metrics.speechRatio < 0.05
+                    ? 'مستوى الصوت في التسجيل منخفض جداً؛ جرّب مرة أخرى بصوت أعلى وقريب من الميكروفون.'
+                    : 'تقدر تكتب أو تلصق الكلمات اللي قرأتها بنفسك، وهنحلل الحروف والمخارج من النص مع قياسات الصوت.'}
                 </p>
-                <p className="opacity-70">فهمتُ منك: {heard}</p>
-                {!!letterCheck?.confusions?.length && (
-                  <div className="rounded-xl bg-amber-500/10 p-3">
-                    <p className="font-bold">🎯 حروف تحتاج تدريباً</p>
-                    <div className="mt-1 flex flex-wrap gap-1.5">
-                      {letterCheck.confusions.slice(0, 4).map((c) => (
-                        <span key={c.key} className="rounded-full bg-white/60 px-2 py-0.5 text-xs dark:bg-white/10">
-                          {LETTERS[c.from]?.name || c.from} → {LETTERS[c.to]?.name || c.to} ({ar(c.count)})
-                        </span>
+                <textarea
+                  rows={3}
+                  dir="rtl"
+                  value={manual}
+                  onChange={(e) => setManual(e.target.value)}
+                  placeholder="اكتب ما قرأته من الآية هنا…"
+                  className="w-full rounded-xl border border-black/10 bg-white/70 p-2 font-quran text-lg leading-9 outline-none focus:border-gold dark:bg-black/20"
+                />
+                <button className="btn-ghost !min-h-0 px-3 py-1 text-sm" onClick={analyzeManual} disabled={!manual.trim()}>
+                  🔍 حلّل النص المكتوب
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {report.findings.map((f) => (
+                <div key={f.id} className={`rounded-2xl border p-3 text-sm ${TONE[f.tone] || TONE.info}`}>
+                  <p className="font-bold">{f.icon} {f.title}</p>
+                  <p className="mt-1 leading-7 opacity-90">{f.body}</p>
+                  {!!f.examples?.length && (
+                    <p className="mt-1 text-xs opacity-70">مواضع ملاحظتها: <span className="font-quran text-base">{f.examples.join('، ')}</span></p>
+                  )}
+                  {!!f.drills?.length && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {f.drills.map((w) => (
+                        <button key={w} onClick={() => playWord(w)}
+                          className="rounded-full border border-gold/50 px-3 py-1 font-quran text-base text-gold">
+                          {playing === `w:${w}` ? '🔊' : '▶'} {w}
+                        </button>
                       ))}
                     </div>
-                    <p className="mt-1 text-xs leading-6 opacity-80">{letterCheck.confusions[0].advice?.body}</p>
-                  </div>
-                )}
-                {!!letterCheck?.drops?.length && (
-                  <p className="text-xs text-amber-600">✂️ يبدو أن هذه الحروف سقطت: {letterCheck.drops.map((d) => d.letter).join('، ')}</p>
-                )}
-                {onOpenMakhraj && (
-                  <button className="btn-ghost w-full" onClick={() => onOpenMakhraj(ayah.n)}>🗣️ تدريب المخارج على هذه الآية</button>
-                )}
-              </>
-            )}
-            <p className="text-xs opacity-60">فحص آلي تقريبي للكلمات والحروف، ولا يحكم على التجويد حكماً قطعياً. اعرض تلاوتك على مُقرئ متقن.</p>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-2xl bg-emerald-500/10 p-3 text-sm leading-7">
+              <p className="font-bold">🧭 خطة تدريب سريعة</p>
+              <ol className="mr-4 mt-1 list-decimal space-y-1">
+                <li>استمع للكلمة من القارئ بسرعة بطيئة، وركّز على موضع الحرف في الفم.</li>
+                <li>ردّد الكلمة ٣ مرات ببطء مع وضع يدك على الحلق أو الشفتين حسب المخرج.</li>
+                <li>سجّل الكلمة وحدها، ثم كرّر الآية كاملة وأعد التحليل.</li>
+              </ol>
+            </div>
+
+            <p className="text-xs opacity-60">
+              ⚠️ هذا تحليل تقريبي يعتمد على التفريغ الآلي وقياسات الصوت، وليس حكماً قطعياً على المخارج أو التجويد.
+              اعرض تلاوتك على مُقرئ متقن لأخذ الإجازة والتصحيح النهائي.
+            </p>
           </div>
-        ) : (
-          <p className="text-xs opacity-60">الفحص الآلي للتلاوة يحتاج متصفح كروم أو إيدج أو سفاري.</p>
-        )
+        </>
       )}
 
-      <div className="flex justify-between gap-2">
-        <button className="btn-ghost" disabled={i === 0} onClick={() => jump(-1)}>⏮ الآية السابقة</button>
-        <button className="btn-main" disabled={i >= ayahs.length - 1} onClick={() => jump(1)}>الآية التالية ⏭</button>
-      </div>
-
-      {err && <p className="rounded-xl bg-red-500/10 p-3 text-sm text-red-500">{err}</p>}
-
-      {!focus && (
-        <div className="flex flex-wrap gap-2">
-          {phase === 'idle' && <button className="btn-gold" onClick={start}>🎧 ابدأ دورة الحفظ ({ar(repeats)} تكرارات)</button>}
-          {phase === 'listen' && <span className="rounded-xl bg-emerald-500/10 px-4 py-2 text-sm">استمع وردّد مع الشيخ…</span>}
-          {phase === 'review' && (
-            <>
-              {userUrl && <audio controls src={userUrl} className="h-10" />}
-              <button className="btn-ghost" onClick={() => { setPlaying(true); setToken((t) => t + 1); }}>🔊 اسمع التلاوة الأصلية للمقارنة</button>
-              <button className="btn-ghost" onClick={start}>🔄 أعد الدورة</button>
-              <button className="btn-main" onClick={done}>✅ حفظتها — التالية</button>
-            </>
-          )}
-        </div>
-      )}
-
-      {!focus && srOk && (
-        <label className="flex items-center gap-2 text-xs opacity-80">
-          <input type="checkbox" checked={sttOnly} onChange={(e) => setSttOnly(e.target.checked)} />
-          فحص بدون تسجيل صوتي (إن لم يظهر لك النص أثناء التسميع)
-        </label>
-      )}
-
-      <AudioPlayer floating={focus} src={audioUrl(surah.id, ayah.n, reciter)} playing={playing} setPlaying={setPlaying}
-        rate={rate} setRate={setRate} token={token} onEnded={onEnded} />
+      <LetterGuide quran={quran} reciter={reciter} />
     </div>
   );
 }
